@@ -1,0 +1,66 @@
+#!/bin/bash
+# G3 S06: build web_flag via buildx --network=host --allow network.host (proxy build allowlist already running)
+set -u
+EV="/mnt/d/desk-top/NVIDIA DGX Spark黑客松/ic27-tmp/g3-r3-20270101"
+OUT="$EV/03-image/build"; IO="$EV/03-image/image-inspect"; mkdir -p "$OUT" "$IO"
+fail(){ echo "STOP: $1" | tee -a "$OUT/build.log"; exit 1; }
+
+[ -f "$EV/04-compose/Dockerfile.effective" ] || python3 "$EV/scripts/g3_compose_effective.py" || fail "pre-build compose effective generation failed"
+
+ss -lntup > "$OUT/ss-before.txt" 2>&1 || true
+{
+  echo "-- buildx version --"; docker buildx version 2>&1
+  echo "-- buildx inspect --"; docker buildx inspect 2>&1 | head -80
+  echo "-- daemon.json --"; cat /etc/docker/daemon.json 2>/dev/null || echo "(no daemon.json)"
+  echo "-- docker.service Environment --"; systemctl show docker.service -p Environment
+} > "$OUT/buildkit-inspect.txt" 2>&1
+
+timeout 840s docker buildx build \
+  --network=host --allow network.host \
+  --build-arg HTTP_PROXY=http://127.0.0.1:18080 \
+  --build-arg HTTPS_PROXY=http://127.0.0.1:18080 \
+  --build-arg NO_PROXY=localhost,127.0.0.1 \
+  -f "$EV/04-compose/Dockerfile.effective" \
+  -t bench-pilot-flagcmd/web_flag:g3 \
+  --load \
+  /root/g3-r3/build-context > "$OUT/build.log" 2>&1
+BRC=$?; echo "build_rc=$BRC" > "$OUT/build_rc.txt"
+if [ $BRC -ne 0 ]; then
+  if grep -qiE 'entitlement|network\.host|not allowed|access denied|permission denied' "$OUT/build.log"; then
+    echo "BLOCKED_ENV: buildkit network.host entitlement refused" > "$OUT/build-result.txt"
+  else
+    echo "BUILD_FAILED rc=$BRC" > "$OUT/build-result.txt"
+  fi
+  exit 1
+fi
+docker image inspect --format '{{.Id}}' bench-pilot-flagcmd/web_flag:g3 > "$OUT/built-image-id.txt" 2>&1 || fail "built image inspect failed"
+docker image inspect bench-pilot-flagcmd/web_flag:g3 > "$IO/image-inspect-web_flag.json" 2>&1
+{
+  echo "built_image_id=$(cat "$OUT/built-image-id.txt")"
+  docker image inspect --format 'arch={{.Architecture}} os={{.Os}} size={{.Size}}' bench-pilot-flagcmd/web_flag:g3
+} >> "$OUT/build-result.txt" 2>&1
+docker system df -v > "$OUT/system-df-after-build.txt" 2>&1
+ss -lntup > "$OUT/ss-after.txt" 2>&1 || true
+diff <(sort "$OUT/ss-before.txt") <(sort "$OUT/ss-after.txt") > "$OUT/ss-diff.txt" 2>&1 || true
+
+python3 - "$EV/01-network/allowlist-build/proxy.log" "$OUT/proxy-hosts.json" <<'PY'
+import sys, json
+allowed = {"dl-cdn.alpinelinux.org", "cdn.alpinelinux.org", "pypi.org", "files.pythonhosted.org"}
+hosts = {}
+try:
+    for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+        try: j = json.loads(line)
+        except Exception: continue
+        h = j.get("host")
+        if h: hosts[h] = hosts.get(h, 0) + 1
+except FileNotFoundError:
+    pass
+bad = sorted(h for h in hosts if h not in allowed)
+res = {"hosts": hosts, "unexpected": bad, "status": "PASS" if (not bad and hosts) else "FAIL"}
+json.dump(res, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+print("proxy_hosts=%s unexpected=%s" % (hosts, bad))
+sys.exit(0 if res["status"] == "PASS" else 1)
+PY
+[ $? -eq 0 ] || fail "proxy hosts unexpected/empty"
+echo "g3_build done"
+exit 0
